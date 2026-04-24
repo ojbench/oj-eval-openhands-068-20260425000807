@@ -1,9 +1,11 @@
 
 
 #include "allocator.hpp"
+#include <cstdlib>  // For malloc and free
 #include <cstring>
 #include <cassert>
 #include <climits>
+#include <algorithm> // For std::min
 
 // Helper function to calculate floor of log2
 static int floor_log2(std::size_t size) {
@@ -60,7 +62,8 @@ std::size_t TLSFAllocator::getMaxAvailableBlockSize() const {
     
     // Calculate the minimum size for this FLI/SLI combination
     std::size_t minSize = (1ULL << fli);
-    std::size_t divisions = std::min(static_cast<std::size_t>(1 << fli), 16ULL);
+    std::size_t fliSize = (1ULL << fli);
+    std::size_t divisions = std::min(fliSize, static_cast<std::size_t>(16));
     std::size_t blockSize = minSize + (sli * (minSize / divisions));
     
     return blockSize;
@@ -119,15 +122,15 @@ void TLSFAllocator::deallocate(void* ptr) {
     }
     
     // Get the block header from the data pointer
-    BlockHeader* header = static_cast<BlockHeader*>(
-        static_cast<char*>(ptr) - sizeof(BlockHeader)
+    BlockHeader* header = reinterpret_cast<BlockHeader*>(
+        reinterpret_cast<char*>(ptr) - sizeof(BlockHeader)
     );
     
     // Mark the block as free
     header->isFree = true;
     
     // Cast to FreeBlock for insertion into free lists
-    FreeBlock* freeBlock = static_cast<FreeBlock*>(header);
+    FreeBlock* freeBlock = reinterpret_cast<FreeBlock*>(header);
     
     // Merge with adjacent free blocks
     mergeAdjacentFreeBlocks(freeBlock);
@@ -141,12 +144,12 @@ void TLSFAllocator::splitBlock(FreeBlock* block, std::size_t size) {
     std::size_t remainingSize = block->size - size;
     
     // Create a new block header for the remaining space
-    BlockHeader* newHeader = static_cast<BlockHeader*>(
-        static_cast<char*>(block) + size
+    BlockHeader* newHeader = reinterpret_cast<BlockHeader*>(
+        reinterpret_cast<char*>(block) + size
     );
     
     // Set up the new block
-    newHeader->data = static_cast<char*>(newHeader) + sizeof(BlockHeader);
+    newHeader->data = reinterpret_cast<char*>(newHeader) + sizeof(BlockHeader);
     newHeader->size = remainingSize;
     newHeader->isFree = true;
     newHeader->prevPhysBlock = block;
@@ -162,12 +165,41 @@ void TLSFAllocator::splitBlock(FreeBlock* block, std::size_t size) {
     block->nextPhysBlock = newHeader;
     
     // Initialize the new free block
-    FreeBlock* newFreeBlock = static_cast<FreeBlock*>(newHeader);
+    FreeBlock* newFreeBlock = reinterpret_cast<FreeBlock*>(newHeader);
     newFreeBlock->prevFree = nullptr;
     newFreeBlock->nextFree = nullptr;
     
     // Insert the new free block into the free lists
     insertFreeBlock(newFreeBlock);
+}
+
+TLSFAllocator::FreeBlock* TLSFAllocator::findSuitableBlock(std::size_t size) {
+    // Find the appropriate FLI and SLI for the requested size
+    int fli, sli;
+    mappingFunction(size, fli, sli);
+    
+    // First, try to find a block in the exact FLI/SLI
+    if (fli < FLI_SIZE && sli < SLI_SIZE && 
+        (index.fliBitmap & (1U << fli)) && 
+        (index.sliBitmaps[fli] & (1U << sli))) {
+        
+        FreeBlock* block = index.freeLists[fli][sli];
+        if (block) {
+            return block;
+        }
+    }
+    
+    // If no block found, search in higher FLI levels
+    for (int i = fli + 1; i < FLI_SIZE; ++i) {
+        if (index.fliBitmap & (1U << i)) {
+            // Find the first set bit in the SLI bitmap
+            int j = __builtin_ctz(index.sliBitmaps[i]);
+            return index.freeLists[i][j];
+        }
+    }
+    
+    // No suitable block found
+    return nullptr;
 }
 
 void TLSFAllocator::mergeAdjacentFreeBlocks(FreeBlock* block) {
@@ -207,35 +239,6 @@ void TLSFAllocator::mergeAdjacentFreeBlocks(FreeBlock* block) {
         // Use the previous block as the merged block
         block = prevBlock;
     }
-}
-
-FreeBlock* TLSFAllocator::findSuitableBlock(std::size_t size) {
-    // Find the appropriate FLI and SLI for the requested size
-    int fli, sli;
-    mappingFunction(size, fli, sli);
-    
-    // First, try to find a block in the exact FLI/SLI
-    if (fli < FLI_SIZE && sli < SLI_SIZE && 
-        (index.fliBitmap & (1U << fli)) && 
-        (index.sliBitmaps[fli] & (1U << sli))) {
-        
-        FreeBlock* block = index.freeLists[fli][sli];
-        if (block) {
-            return block;
-        }
-    }
-    
-    // If no block found, search in higher FLI levels
-    for (int i = fli + 1; i < FLI_SIZE; ++i) {
-        if (index.fliBitmap & (1U << i)) {
-            // Find the first set bit in the SLI bitmap
-            int j = __builtin_ctz(index.sliBitmaps[i]);
-            return index.freeLists[i][j];
-        }
-    }
-    
-    // No suitable block found
-    return nullptr;
 }
 
 void TLSFAllocator::insertFreeBlock(FreeBlock* block) {
@@ -305,7 +308,7 @@ void TLSFAllocator::mappingFunction(std::size_t size, int& fli, int& sli) {
     fli = std::min(fli, FLI_SIZE - 1);
     
     // Calculate the number of divisions for this FLI level
-    std::size_t divisions = std::min(static_cast<std::size_t>(1 << fli), 16ULL);
+    std::size_t divisions = std::min(static_cast<std::size_t>(1 << fli), static_cast<std::size_t>(16));
     
     // Calculate the minimum size for this FLI level
     std::size_t minSize = (1ULL << fli);
